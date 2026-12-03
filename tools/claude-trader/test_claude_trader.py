@@ -642,7 +642,7 @@ class AlgoEngineTest(Base):
         self.assertIn("algorithm panic decides: QQQ rsi2 2.1 < 5: panic, buy TQQQ", out)
         bodies = [b for _, b in self.app.orders]
         self.assertEqual([(b["side"], b["symbol"]) for b in bodies], [("BUY", "TQQQ")])
-        self.assertEqual(bodies[0]["notional"], "500000.00")
+        self.assertEqual(bodies[0]["notional"], "499000.00")   # $1,000 stays cash
         self.assertEqual(bodies[0]["clientOrderId"], "algo-2026-11-20-buy-TQQQ")
         self.assertTrue(bodies[0]["rationale"].startswith("ALGO panic:"))
         self.assertEqual(len(self.app.journal), 1)
@@ -674,11 +674,19 @@ class AlgoEngineTest(Base):
         orders = ct.plan_orders({"TQQQ": 0.5}, 500000.0, positions, park=True)
         self.assertEqual(orders[0], ("SELL", "SPY", {"qty": "100"}))
         self.assertEqual(orders[1][:2], ("SELL", "BIL"))
-        self.assertEqual(orders[-1], ("BUY", "TQQQ", {"notional": "250000.00"}))
+        self.assertEqual(orders[-1], ("BUY", "TQQQ", {"notional": "249500.00"}))
         self.assertEqual(ct.plan_orders(None, 500000.0, positions, park=True), [])
-        same = [{"symbol": "TQQQ", "qty": "1", "availableQty": "1", "marketValue": "250500"},
+        same = [{"symbol": "TQQQ", "qty": "1", "availableQty": "1", "marketValue": "250000"},
                 {"symbol": "BIL", "qty": "1", "availableQty": "1", "marketValue": "245000"}]
         self.assertEqual(ct.plan_orders({"TQQQ": 0.5}, 500000.0, same, park=True), [])
+
+    def test_a_full_allocation_leaves_cash_and_crypto_paths_use_a_dash(self):
+        orders = ct.plan_orders({"AAPL": 1 / 3, "AMD": 1 / 3, "TSLA": 1 / 3}, 500000.0, [], park=False)
+        self.assertEqual([o[2]["notional"] for o in orders], ["166333.33"] * 3)
+        self.app.indicators = {"QQQ": ind(608, sma5=640, rsi2=2.1), "BTC-USD": ind(60000, sma50=70000)}
+        agent = ct.pick_agent(ct.load_agents(self.cfg()).agents, "claude")
+        ind_, _, _ = ct.algo_inputs(self.cfg(), agent, algos.CryptoStack(coins="BTC/USD"))
+        self.assertEqual(ind_["BTC/USD"]["price"], 60000.0)
 
     def test_month_end_and_due_windows(self):
         self.assertTrue(ct.month_end({"tradingDate": "2026-11-30", "nextRegularOpen": "2026-12-01T14:30:00Z"}))

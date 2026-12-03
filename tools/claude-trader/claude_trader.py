@@ -1830,7 +1830,8 @@ def algo_inputs(cfg: Config, agent: Agent, strat) -> tuple:
     give them (the decision is then retried next minute)."""
     ind = {}
     for sym in strat.needs():
-        status, body = api_get(cfg, agent, f"/api/v1/assets/{urllib.parse.quote(sym, safe='')}/indicators")
+        path_sym = urllib.parse.quote(sym.replace("/", "-"), safe="")    # crypto pairs go in paths as BTC-USD
+        status, body = api_get(cfg, agent, f"/api/v1/assets/{path_sym}/indicators")
         if status != 200 or not isinstance(body, dict):
             raise ValueError(f"indicators of {sym}: {http_problem(status, body)}")
         ind[sym] = {k: algos.num(v) for k, v in body.items() if k not in ("symbol", "asOf", "todayIncluded")}
@@ -1851,9 +1852,10 @@ def plan_orders(targets: dict | None, equity: float, positions: list, park: bool
         return []
     held = {p["symbol"]: p for p in positions if isinstance(p, dict) and p.get("symbol")}
     value = {s: algos.num(p.get("marketValue")) or 0.0 for s, p in held.items()}
-    want = {s: w * equity for s, w in targets.items() if w > 0}
+    investable = max(0.0, equity - ALGO_CASH_KEEP)   # weights are of this, so a full allocation never lacks a cent
+    want = {s: w * investable for s, w in targets.items() if w > 0}
     if park:
-        want[algos.PARK] = max(0.0, equity - sum(want.values()) - ALGO_CASH_KEEP)
+        want[algos.PARK] = max(0.0, investable - sum(want.values()))
     sells, buys = [], []
     for sym in sorted(set(held) | set(want)):
         cur, tgt = value.get(sym, 0.0), want.get(sym, 0.0)
