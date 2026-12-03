@@ -46,6 +46,9 @@ public final class RecentAuthInterceptor implements HandlerInterceptor {
   /** @throws ApiException 403 {@code RECENT_AUTH_REQUIRED} unless {@code p} re-entered the password recently */
   public void check(PlayerPrincipal p) {
     Instant at = p.authenticatedAt();
+    if (p.ownerKey()) {        // the owner key is itself the proof: there is no session to have been stolen
+      return;
+    }
     if (p.authMethod() != AuthMethod.SESSION || at == null || at.plus(window).isBefore(time.now())) {
       throw ApiException.of(ErrorCode.RECENT_AUTH_REQUIRED,
               "This action needs a recent password check (within " + window.toMinutes() + " minutes).")

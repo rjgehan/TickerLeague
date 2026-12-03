@@ -67,6 +67,12 @@ public final class RouteAuthorization {
     return (auth, ctx) -> decide(auth, null, true);
   }
 
+  /** A browser session, or an owner key (scope owner, a human admin's; X-Stocks-Owner-Key). */
+  public static AuthorizationManager<RequestAuthorizationContext> sessionOrOwnerKey() {
+    return (auth, ctx) -> auth.get() != null && auth.get().getPrincipal() instanceof PlayerPrincipal p
+        && p.ownerKey() ? GRANTED : decide(auth, null, true);
+  }
+
   /** A browser session that also holds {@code scope} (sessions hold every scope, so only the session part bites). */
   public static AuthorizationManager<RequestAuthorizationContext> sessionWithScope(String scope) {
     return (auth, ctx) -> decide(auth, scope, true);

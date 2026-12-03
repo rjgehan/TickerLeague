@@ -195,12 +195,16 @@ public class SecurityConfig {
   @Bean
   @Order(2)
   SecurityFilterChain adminChain(HttpSecurity http, ProblemWriter problems, CookieCsrfTokenRepository csrf,
-                                 SecurityContextRepository contexts, PlayerQueries players) throws Exception {
+                                 SecurityContextRepository contexts, PlayerQueries players,
+                                 ApiKeyAuthenticationProvider apiKeys, RateLimitServiceImpl rateLimits)
+      throws Exception {
     SecurityErrors errors = new SecurityErrors(problems, false, request -> false);
     http.securityMatcher("/api/v1/admin/**")
         .addFilterBefore(new AdminSessionOnlyFilter(problems), SecurityContextHolderFilter.class)
+        // the owner key (its own header, scope owner, a human admin's) is the one way in besides a session
+        .addFilterBefore(new OwnerKeyFilter(apiKeys, problems, rateLimits), CsrfFilter.class)
         .authorizeHttpRequests(a -> a.anyRequest().access(RouteAuthorization.activeAdmin(players)))
-        .csrf(c -> c.spa().csrfTokenRepository(csrf));
+        .csrf(c -> c.spa().csrfTokenRepository(csrf).ignoringRequestMatchers(OwnerKeyFilter.PRESENT));
     common(http, errors, contexts, true);
     return http.build();
   }
@@ -232,11 +236,13 @@ public class SecurityConfig {
     http.securityMatcher(API_PATHS)
         .addFilterBefore(new BearerTokenFilter(apiKeys, oauth.enabled() ? oauthTokens : null, challenge, problems,
             rateLimits), CsrfFilter.class)
+        .addFilterBefore(new OwnerKeyFilter(apiKeys, problems, rateLimits), CsrfFilter.class)
         // Phase 2 §17.10: API-key calls, counted after the rest of the chain answered (403/429 included)
         .addFilterAfter(new ApiAccessLogFilter(apiAccessLog), BearerTokenFilter.class)
         // §17.5: reads and per-IP limits, charged only for requests that passed authorization
         .addFilterAfter(new RateLimitFilter(rateLimits, activity, problems), AuthorizationFilter.class)
-        .csrf(c -> c.spa().csrfTokenRepository(csrf).ignoringRequestMatchers(BearerTokenFilter.BEARER))
+        .csrf(c -> c.spa().csrfTokenRepository(csrf).ignoringRequestMatchers(BearerTokenFilter.BEARER,
+            OwnerKeyFilter.PRESENT))
         .authorizeHttpRequests(a -> a
             // the ASYNC dispatch that completes a stream (GET /api/v1/stream, §19.3) was authorized as a REQUEST
             .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
@@ -247,6 +253,8 @@ public class SecurityConfig {
             .requestMatchers("/api/v1/me/notifications", "/api/v1/me/notifications/**")
                 .access(RouteAuthorization.scope(Scopes.ACCOUNT_READ))
             .requestMatchers(HttpMethod.GET, "/api/v1/me").authenticated()
+            // the bots a person owns: their browser session or their owner key (X-Stocks-Owner-Key)
+            .requestMatchers("/api/v1/me/bots", "/api/v1/me/bots/**").access(RouteAuthorization.sessionOrOwnerKey())
             .requestMatchers("/api/v1/me/**", "/api/v1/auth/logout", "/api/v1/auth/reauth")
                 .access(RouteAuthorization.session())
             .requestMatchers(HttpMethod.POST, "/api/v1/account/reset")

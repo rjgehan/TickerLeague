@@ -21,6 +21,12 @@ public final class Scopes {
    */
   public static final String BOTS_RUN = "bots:run";
 
+  /**
+   * The owner key: a human admin's own key for admin and bot-owner work without a browser (an assistant running the
+   * league). Never with another scope, never on a bot, accepted only in the X-Stocks-Owner-Key header.
+   */
+  public static final String OWNER = "owner";
+
   /** Read-only scopes (the default for personal keys, §17.2). */
   public static final Set<String> READ_ONLY = Set.of(MARKET_READ, ACCOUNT_READ, LEAGUE_READ);
 

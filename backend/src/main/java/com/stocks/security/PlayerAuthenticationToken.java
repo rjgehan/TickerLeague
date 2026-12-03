@@ -56,7 +56,8 @@ public final class PlayerAuthenticationToken extends AbstractAuthenticationToken
   static List<GrantedAuthority> authoritiesFor(PlayerPrincipal p) {
     List<GrantedAuthority> out = new ArrayList<>();
     out.add(new SimpleGrantedAuthority(ROLE_PLAYER));
-    if (p.authMethod() == AuthMethod.SESSION && p.role() == PlayerRole.ADMIN && p.kind() == PlayerKind.HUMAN) {
+    if (p.authMethod() == AuthMethod.SESSION && p.role() == PlayerRole.ADMIN && p.kind() == PlayerKind.HUMAN
+        || p.ownerKey()) {   // an owner key is accepted only in its own header (OwnerKeyFilter)
       out.add(new SimpleGrantedAuthority(ROLE_ADMIN));
     }
     out.add(new SimpleGrantedAuthority(switch (p.authMethod()) {

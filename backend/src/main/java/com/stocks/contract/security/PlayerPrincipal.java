@@ -30,6 +30,17 @@ public record PlayerPrincipal(long playerId, String playerPublicId, String handl
     return role == PlayerRole.ADMIN;
   }
 
+  /** An owner key (scope owner) of a human admin: does admin and bot-owner work like that admin's session. */
+  public boolean ownerKey() {
+    return authMethod == AuthMethod.API_KEY && role == PlayerRole.ADMIN && kind == PlayerKind.HUMAN
+        && scopes.equals(Set.of(Scopes.OWNER));
+  }
+
+  /** A person on a browser session, or that person's owner key. */
+  public boolean sessionOrOwnerKey() {
+    return authMethod == AuthMethod.SESSION || ownerKey();
+  }
+
   public boolean isAi() {
     return kind == PlayerKind.AI;
   }

@@ -88,7 +88,8 @@ public class ApiKeyService {
   public IssuedKey issue(long playerId, String name, Set<String> scopes, Instant expiresAtOrNull, long createdBy) {
     String n = validateName(name);
     if (scopes == null || scopes.isEmpty()
-        || !Scopes.ALL.containsAll(scopes) && !scopes.equals(Set.of(Scopes.BOTS_RUN))) {
+        || !Scopes.ALL.containsAll(scopes) && !scopes.equals(Set.of(Scopes.BOTS_RUN))
+        && !scopes.equals(Set.of(Scopes.OWNER))) {
       throw ApiException.validation("scopes", "A non-empty subset of " + new TreeSet<>(Scopes.ALL));
     }
     if (!properties.security().hasApiKeyPepper()) {

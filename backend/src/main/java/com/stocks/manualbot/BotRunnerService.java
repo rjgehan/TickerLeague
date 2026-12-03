@@ -34,6 +34,10 @@ public class BotRunnerService {
 
   /** The runner key's name; issuing a new one revokes the old ones. */
   public static final String RUNNER_KEY_NAME = "claude-trader runner";
+  /** The owner key's name; issuing a new one revokes the old ones. */
+  public static final String OWNER_KEY_NAME = "owner key";
+  /** How long an owner key lives. */
+  public static final int OWNER_KEY_DAYS = 90;
   /** A bot key minted for the runner; minting a new one revokes the old ones. */
   public static final String BOT_KEY_NAME = "claude-trader (auto)";
 
@@ -52,7 +56,7 @@ public class BotRunnerService {
 
   /** {@code POST /me/bots/runner-key}: a person on a browser who owns at least one bot; the old runner keys end. */
   public ApiKeyCreatedDto issueRunnerKey(PlayerPrincipal human, RequestMeta meta) {
-    if (human == null || human.authMethod() != AuthMethod.SESSION || human.kind() != PlayerKind.HUMAN) {
+    if (human == null || !human.sessionOrOwnerKey() || human.kind() != PlayerKind.HUMAN) {
       throw ApiException.of(ErrorCode.FORBIDDEN, "The runner key needs a person signed in on a browser.");
     }
     if (repo.botsOwnedBy(human.playerId()).isEmpty()) {
@@ -66,6 +70,26 @@ public class BotRunnerService {
     audit.record(AuditEntry.of(AuditCategory.KEY, "KEY_ISSUE", AuditOutcome.OK).withActor(human).withMeta(meta)
         .withTarget("api_key", key.keyId()).withDetail("player", human.handle())
         .withDetail("scopes", List.of(Scopes.BOTS_RUN)).withDetail("personal", true));
+    return apiKeys.created(key);
+  }
+
+  /**
+   * {@code POST /me/owner-key}: a human admin on a browser (with a recent password check) issues their owner key:
+   * scope owner, 90 days, accepted only in X-Stocks-Owner-Key for admin and bot-owner work. The old ones end.
+   */
+  public ApiKeyCreatedDto issueOwnerKey(PlayerPrincipal human, RequestMeta meta) {
+    if (human == null || human.authMethod() != AuthMethod.SESSION || human.kind() != PlayerKind.HUMAN
+        || !human.isAdmin()) {
+      throw ApiException.of(ErrorCode.FORBIDDEN, "Only the admin, signed in on a browser, issues an owner key.");
+    }
+    for (String old : repo.liveKeyIdsNamed(human.playerId(), OWNER_KEY_NAME)) {
+      apiKeys.revoke(old, human.playerId(), human.playerId());
+    }
+    ApiKeyService.IssuedKey key = apiKeys.issue(human.playerId(), OWNER_KEY_NAME, Set.of(Scopes.OWNER),
+        apiKeys.expiry(OWNER_KEY_DAYS), human.playerId());
+    audit.record(AuditEntry.of(AuditCategory.KEY, "KEY_ISSUE", AuditOutcome.OK).withActor(human).withMeta(meta)
+        .withTarget("api_key", key.keyId()).withDetail("player", human.handle())
+        .withDetail("scopes", List.of(Scopes.OWNER)).withDetail("personal", true));
     return apiKeys.created(key);
   }
 

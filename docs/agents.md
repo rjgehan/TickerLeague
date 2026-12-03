@@ -537,6 +537,14 @@ claude.ai connector), so each agent trades as its own player and shows up on the
   is replaced). So a new bot is: create it under Admin -> Players (no key needed), save its strategy on its page, and
   it checks in from the next scheduled time. Clearing its strategy or freezing it stops it. A bot also listed as an
   `[[agent]]` in the file uses the file's settings and key. A new runner key ends the old one.
+- **The owner key (run the league from a terminal or an assistant).** Admin -> Bots -> **Issue owner key** (recent
+  password check, the admin only) gives a key with the single scope `owner`, valid 90 days. Sent in the
+  `X-Stocks-Owner-Key` header (never `Authorization`), it does what the admin does on a browser, without a session
+  or a password check: everything under `/api/v1/admin/**` and the bot-owner routes `/api/v1/me/bots/**` (strategies,
+  names, run requests, the runner key). It cannot read or trade any account, issue another owner key, or be held by
+  a bot; in `Authorization` it is an ordinary key with no rights. Every action is audited as the admin, and a new
+  owner key ends the old one. `tools/league-admin/league.py` uses it (`bots`, `strategy`, `name`, `create`, `get`,
+  `send`), reading it from `STOCKS_OWNER_KEY` or `~/.stocks/owner-key`.
 - **Coded bots (the algorithm engine).** A bot whose strategy on its page starts with a line `ALGO <name> key=value
   ...` is traded by code (`tools/claude-trader/algos.py`), not by Claude. The trader looks every minute; stock
   algorithms decide once in the last 10 minutes of each regular session, crypto ones at 15:50 ET every day, exactly as

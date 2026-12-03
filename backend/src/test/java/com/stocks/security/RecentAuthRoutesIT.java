@@ -45,7 +45,8 @@ class RecentAuthRoutesIT extends ContractMocksWebTest {
       "DELETE /api/v1/admin/calendar/overrides/{date}",
       "POST /api/v1/admin/corporate-actions/{id}/resolve",
       "POST /api/v1/me/api-keys",
-      "POST /api/v1/me/bots/runner-key");
+      "POST /api/v1/me/bots/runner-key",
+      "POST /api/v1/me/owner-key");
 
   @Autowired @Qualifier("requestMappingHandlerMapping") RequestMappingHandlerMapping mappings;
 

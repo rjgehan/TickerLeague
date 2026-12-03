@@ -48,6 +48,18 @@ public class BotRunnerController {
     return runner.issueRunnerKey(human, RequestMetas.of(request, human));
   }
 
+  @PostMapping("/me/owner-key")
+  @ResponseStatus(HttpStatus.CREATED)
+  @RecentAuth
+  @Operation(summary = "Issue my owner key", description = "Session only, recent password check, the admin only. A "
+      + "key with the single scope owner that does admin and bot-owner work without a browser (for an assistant "
+      + "running the league): send it in the X-Stocks-Owner-Key header, not Authorization. Expires in 90 days; your "
+      + "earlier owner keys are revoked. Every action is audited as you. The token is shown once.")
+  public ApiKeyCreatedDto issueOwnerKey(HttpServletRequest request) {
+    PlayerPrincipal human = CurrentPlayer.require();
+    return runner.issueOwnerKey(human, RequestMetas.of(request, human));
+  }
+
   @GetMapping("/runner/bots")
   @Operation(summary = "The bots a runner key runs", description = "Runner key only (bots:run): the key owner's "
       + "active bots with a strategy saved on their page, by handle.")

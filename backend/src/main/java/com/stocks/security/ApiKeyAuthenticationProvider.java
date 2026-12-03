@@ -111,7 +111,7 @@ public class ApiKeyAuthenticationProvider implements AuthenticationProvider {
       return Set.of();
     }
     return Arrays.stream(stored.trim().split("\\s+"))
-        .filter(s -> Scopes.ALL.contains(s) || Scopes.BOTS_RUN.equals(s))
+        .filter(s -> Scopes.ALL.contains(s) || Scopes.BOTS_RUN.equals(s) || Scopes.OWNER.equals(s))
         .collect(Collectors.toUnmodifiableSet());
   }
 

@@ -790,6 +790,14 @@ export class MockServer {
       for (const k of this.s.keys) if (k.handle === this.s.me.handle && k.name === 'claude-trader runner') k.revokedAt ??= iso()
       return json(this.issueKey(this.s.me.handle, 'claude-trader runner', ['bots:run'], null), 201)
     })
+    // the admin's owner key (scope owner, 90 days): a new one ends the old ones
+    r('POST', '/me/owner-key', () => {
+      const stale = this.requireRecentAuth()
+      if (stale) return stale
+      if (this.s.me.role !== 'ADMIN') return problem(403, 'FORBIDDEN', 'Forbidden', 'Only the admin issues an owner key.')
+      for (const k of this.s.keys) if (k.handle === this.s.me.handle && k.name === 'owner key') k.revokedAt ??= iso()
+      return json(this.issueKey(this.s.me.handle, 'owner key', ['owner'], 90), 201)
+    })
     r('DELETE', '/me/api-keys/{keyId}', ({ params }) => {
       const k = this.s.keys.find((x) => x.keyId === params[0] && x.handle === this.s.me.handle)
       if (!k) return problem(404, 'NOT_FOUND', 'Not found')

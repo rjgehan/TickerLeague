@@ -199,7 +199,7 @@ public class ManualBotService {
    * owner or the admin; writes also need the human and the bot ACTIVE.
    */
   Operator operator(PlayerPrincipal human, String handle, boolean write) {
-    if (human == null || human.authMethod() != AuthMethod.SESSION || human.kind() != PlayerKind.HUMAN) {
+    if (human == null || !human.sessionOrOwnerKey() || human.kind() != PlayerKind.HUMAN) {
       throw ApiException.of(ErrorCode.FORBIDDEN, "The manual console needs a person signed in on a browser.");
     }
     PlayerRecord bot = players.byHandle(handle).orElseThrow(() -> ApiException.of(ErrorCode.PLAYER_NOT_FOUND,
@@ -256,7 +256,7 @@ public class ManualBotService {
    * only the bots it owns: the list feeds the owner's prompts screen).
    */
   public List<ManualBotDto> mine(PlayerPrincipal human) {
-    if (human == null || human.authMethod() != AuthMethod.SESSION || human.kind() != PlayerKind.HUMAN) {
+    if (human == null || !human.sessionOrOwnerKey() || human.kind() != PlayerKind.HUMAN) {
       throw ApiException.of(ErrorCode.FORBIDDEN, "The manual console needs a person signed in on a browser.");
     }
     List<ManualBotDto> out = new ArrayList<>();

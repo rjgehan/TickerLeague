@@ -13,6 +13,7 @@ import { cx } from '@/components/ui/cx'
 import { AiChip, Avatar } from '@/features/league/PlayerBadge'
 import { RUN_STATUSES, formatTokens, formatUsd, runCounts, spendMeter, statusLabel, statusTone } from './agentView'
 import { PlanUsagePanel } from './PlanUsagePanel'
+import { OwnerKeyCard } from './OwnerKeyCard'
 import { RunnerKeyCard } from './RunnerKeyCard'
 import { RunAll } from './RunAll'
 import { RunNow } from './RunNow'
@@ -219,6 +220,7 @@ export function AdminBots() {
       </div>
       <PlanUsagePanel />
       <RunnerKeyCard />
+      <OwnerKeyCard />
       {bots.isPending ? (
         <div className="rounded-lg border border-divider bg-bg-1 px-4">
           <SkeletonRows rows={3} cols={3} />

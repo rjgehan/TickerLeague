@@ -207,3 +207,10 @@ export function useIssueRunnerKey() {
     mutationFn: () => withRecentAuth(() => unwrap(api.POST('/api/v1/me/bots/runner-key'))),
   })
 }
+
+/** The admin's owner key (scope owner, 90 days): admin and bot-owner work without a browser. Recent password check. */
+export function useIssueOwnerKey() {
+  return useMutation({
+    mutationFn: () => withRecentAuth(() => unwrap(api.POST('/api/v1/me/owner-key'))),
+  })
+}

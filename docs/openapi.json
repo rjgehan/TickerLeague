@@ -5436,6 +5436,38 @@
         ]
       }
     },
+    "/api/v1/me/owner-key": {
+      "post": {
+        "description": "Session only, recent password check, the admin only. A key with the single scope owner that does admin and bot-owner work without a browser (for an assistant running the league): send it in the X-Stocks-Owner-Key header, not Authorization. Expires in 90 days; your earlier owner keys are revoked. Every action is audited as you. The token is shown once.",
+        "operationId": "issueOwnerKey",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreated"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Error: an RFC 9457 problem with a stable `code` (§6.5, §7.2)"
+          }
+        },
+        "summary": "Issue my owner key",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
     "/api/v1/me/password": {
       "post": {
         "description": "Session only. Verifies the current password, sets the new one (at least 10 characters), rotates this session's id, ends every other session and revokes all of my API keys (§17.3). Errors: BAD_CREDENTIALS, WEAK_PASSWORD; 5 wrong current passwords end this session (UNAUTHENTICATED).",
