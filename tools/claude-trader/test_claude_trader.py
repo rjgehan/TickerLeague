@@ -24,11 +24,13 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 import claude_trader as ct
+import algos
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "claude_trader.py"
@@ -104,6 +106,11 @@ class FakeApp:
         self.runner_key = None    # the key GET /api/v1/runner/bots and POST .../{handle}/key accept
         self.runner_bots = []     # what GET /api/v1/runner/bots lists
         self.minted = []          # the handle of each key POST /api/v1/runner/bots/{handle}/key issued
+        self.indicators = {}      # symbol -> GET /api/v1/assets/{symbol}/indicators (the algorithm engine)
+        self.account = {"equity": "500000.00", "cash": "500000.00", "buyingPower": "500000.00"}
+        self.positions = []       # GET /api/v1/account/positions
+        self.orders = []          # (handle, body) of each POST /api/v1/orders
+        self.journal = []         # (handle, body) of each POST /api/v1/journal
         self.finish_status = None
         self.broken = False
         self.clock = {"session": "CLOSED", "tradingDate": None,
@@ -113,6 +120,22 @@ class FakeApp:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 app.requests.append((self.path, dict(self.headers)))
+                who = app.players.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+                path = urllib.parse.unquote(self.path)
+                engine = None
+                if path.startswith("/api/v1/assets/") and path.endswith("/indicators"):
+                    sym = path[len("/api/v1/assets/"):-len("/indicators")]
+                    engine = (200, app.indicators[sym]) if sym in app.indicators else (404, {"code": "NOT_FOUND"})
+                elif path == "/api/v1/account":
+                    engine = (200, app.account)
+                elif path == "/api/v1/account/positions":
+                    engine = (200, app.positions)
+                if engine and who:
+                    self.send_response(engine[0])
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(engine[1]).encode())
+                    return
                 if self.path == "/api/v1/runner/bots":
                     ok = app.runner_key and self.headers.get("Authorization") == f"Bearer {app.runner_key}"
                     self.send_response(200 if ok else 401)
@@ -166,6 +189,13 @@ class FakeApp:
                         token = f"stk_mint{len(app.minted):04d}_{handle}secretsecretsecret"
                         app.players[token] = handle
                         code, out = 201, {"handle": handle, "keyId": "mint", "token": token}
+                elif self.path == "/api/v1/orders":
+                    replay = any(o[1].get("clientOrderId") == body.get("clientOrderId") for o in app.orders)
+                    app.orders.append((app.players.get(key), body))
+                    code, out = 201, {"order": {"orderId": "ord_x"}, "replayed": replay}
+                elif self.path == "/api/v1/journal":
+                    app.journal.append((app.players.get(key), body))
+                    code, out = 201, {"note": {}, "remainingToday": 10}
                 elif self.path == "/api/v1/agent-runs/plan-usage":
                     app.plan_usage.append((app.players.get(key), body))
                     code, out = 201, body
@@ -226,6 +256,7 @@ class Base(unittest.TestCase):
         self.handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
         ct.STOP.clear()
         ct.RUNNER_CACHE.update(at=0.0, bots=None, why="")
+        ct.ALGO_TEXT_CACHE.clear()
 
     def tearDown(self):
         ct.STOP.clear()
@@ -513,6 +544,134 @@ class RunnerTest(Base):
         with self.assertRaises(ct.ConfigError) as e:
             ct.load_agents(self.cfg())
         self.assertIn("[runner]: key must be the runner key", str(e.exception))
+
+
+def ind(price, sma5=None, sma50=None, sma200=None, rsi2=50.0, **more):
+    """An indicators answer as the app sends it (numbers as strings)."""
+    sma5, sma50, sma200 = sma5 or price, sma50 or price, sma200 or price
+    d = {"symbol": "X", "price": str(price), "sma5": str(sma5), "sma50": str(sma50), "sma200": str(sma200),
+         "vsSma200": str(price / sma200 - 1), "vsSma50": str(price / sma50 - 1), "rsi2": str(rsi2)}
+    d.update({k: str(v) for k, v in more.items()})
+    return d
+
+
+class AlgoStrategyTest(unittest.TestCase):
+    """The coded strategies are pure: indicators, holdings and state in, target weights out."""
+
+    def i(self, **kw):
+        return {k: algos.num(v) for k, v in ind(**kw).items() if k != "symbol"}
+
+    def test_parse(self):
+        self.assertIsNone(algos.parse("Buy quality, hold."))
+        self.assertIsNone(algos.parse("Mention ALGO panic in the middle of a sentence."))
+        p = algos.parse("ALGO panic hold=TQQQ rsi_max=5\nPanic Buyer: buys crashes.")
+        self.assertEqual((p.name, p.symbols()), ("panic", ["QQQ", "TQQQ"]))
+        with self.assertRaises(ValueError):
+            algos.parse("ALGO nonsense")
+
+    def test_panic_buys_the_panic_and_sells_the_bounce(self):
+        st = {}
+        p = algos.Panic(hold="TQQQ", rsi_max=5)
+        d = p.decide(algos.Ctx({"QQQ": self.i(price=600, sma5=640, rsi2=3)}, {}, state=st))
+        self.assertEqual(d.targets, {"TQQQ": 1.0})
+        d = p.decide(algos.Ctx({"QQQ": self.i(price=610, sma5=630, rsi2=20)}, {"TQQQ": 1.0}, state=st))
+        self.assertEqual(d.targets, {"TQQQ": 1.0})                    # still under its 5-day average
+        d = p.decide(algos.Ctx({"QQQ": self.i(price=650, sma5=630, rsi2=80)}, {"TQQQ": 1.0}, state=st))
+        self.assertEqual(d.targets, {})                               # the bounce: out
+        self.assertFalse(st["in"])
+
+    def test_trend_band_and_rotation_wait_for_month_end(self):
+        st = {}
+        t = algos.Trend(signal="QQQ", hold="TQQQ")
+        self.assertEqual(t.decide(algos.Ctx({"QQQ": self.i(price=101, sma200=100)}, {}, state=st)).targets,
+                         {"TQQQ": 1.0})
+        self.assertEqual(t.decide(algos.Ctx({"QQQ": self.i(price=99, sma200=100)}, {}, state=st)).targets,
+                         {"TQQQ": 1.0})                               # inside the band: still ON
+        self.assertEqual(t.decide(algos.Ctx({"QQQ": self.i(price=97, sma200=100)}, {}, state=st)).targets, {})
+        r = algos.Rotation(universe="GLD,TLT", safe="SHY", top=1)
+        ind_ = {"GLD": self.i(price=1, return126=0.10), "TLT": self.i(price=1, return126=0.02),
+                "SHY": self.i(price=1, return126=0.03)}
+        st = {}
+        self.assertEqual(r.decide(algos.Ctx(ind_, {"SNDL": 1.0}, state=st)).targets, {"GLD": 1.0})  # first run
+        self.assertIsNone(r.decide(algos.Ctx(ind_, {"GLD": 1.0}, month_end=False, state=st)).targets)
+        ind_["TLT"]["return126"] = 0.2
+        self.assertEqual(r.decide(algos.Ctx(ind_, {"GLD": 1.0}, month_end=True, state=st)).targets, {"TLT": 1.0})
+
+    def test_dart_is_random_but_repeatable(self):
+        d = algos.Dart(n=5)
+        a = d.decide(algos.Ctx({}, {}, month_end=True, date="2026-12-31", seed="monkey")).targets
+        b = d.decide(algos.Ctx({}, {}, month_end=True, date="2026-12-31", seed="monkey")).targets
+        c = d.decide(algos.Ctx({}, {}, month_end=True, date="2026-12-31", seed="other")).targets
+        self.assertEqual(a, b)
+        self.assertEqual(len(a), 5)
+        self.assertNotEqual(a, c)
+
+    def test_indicators_match_the_apps_fields(self):
+        closes = [100 + (i % 7) for i in range(260)]
+        got = algos.indicators(closes)
+        self.assertAlmostEqual(got["sma5"], sum(closes[-5:]) / 5)
+        self.assertAlmostEqual(got["vsSma200"], closes[-1] / (sum(closes[-200:]) / 200) - 1)
+        self.assertTrue(0 <= got["rsi2"] <= 100)
+
+
+class AlgoEngineTest(Base):
+    """The engine: decides once near the close, trades through the API with replay-safe order ids, keeps state."""
+
+    def setUp(self):
+        super().setUp()
+        self.app.clock = {"session": "REGULAR", "tradingDate": "2026-11-20",
+                          "sessionEndsAt": "2026-11-20T21:00:00Z", "nextRegularOpen": "2026-11-23T14:30:00Z",
+                          "crypto": {"enabled": True}}
+        self.app.indicators = {"QQQ": ind(608, sma5=640, rsi2=2.1)}
+        self.app.strategies[KEY_A] = "ALGO panic hold=TQQQ rsi_max=5\nPanic Buyer."
+        self.write_agents(agent_toml("claude", KEY_A, "From the file."))
+
+    def run_tick(self, cfg, at):
+        llm, coded = ct.split_algos(cfg, ct.load_agents(cfg).agents)
+        self.assertEqual(llm, [])
+        with capture() as out:
+            ct.tick_algos(cfg, coded, at)
+        return out.getvalue()
+
+    def test_decides_near_the_close_buys_once_and_journals(self):
+        cfg = self.cfg()
+        early = datetime(2026, 11, 20, 15, 0, tzinfo=ct.ET)
+        self.run_tick(cfg, early)
+        self.assertEqual(self.app.orders, [])                         # not yet: an hour before the close
+        out = self.run_tick(cfg, datetime(2026, 11, 20, 15, 51, tzinfo=ct.ET))
+        self.assertIn("algorithm panic decides: QQQ rsi2 2.1 < 5: panic, buy TQQQ", out)
+        bodies = [b for _, b in self.app.orders]
+        self.assertEqual([(b["side"], b["symbol"]) for b in bodies], [("BUY", "TQQQ")])
+        self.assertEqual(bodies[0]["notional"], "500000.00")
+        self.assertEqual(bodies[0]["clientOrderId"], "algo-2026-11-20-buy-TQQQ")
+        self.assertTrue(bodies[0]["rationale"].startswith("ALGO panic:"))
+        self.assertEqual(len(self.app.journal), 1)
+        self.run_tick(cfg, datetime(2026, 11, 20, 15, 52, tzinfo=ct.ET))
+        self.assertEqual(len(self.app.orders), 1)                     # decided for the day
+        agent = ct.pick_agent(ct.load_agents(cfg).agents, "claude")
+        self.assertTrue(ct.load_algo_state(agent)["state"]["in"])
+
+    def test_plan_orders_sells_first_parks_in_bil_and_skips_small_changes(self):
+        positions = [{"symbol": "SPY", "qty": "100", "availableQty": "100", "marketValue": "70000"},
+                     {"symbol": "BIL", "qty": "4000", "availableQty": "4000", "marketValue": "400000"}]
+        orders = ct.plan_orders({"TQQQ": 0.5}, 500000.0, positions, park=True)
+        self.assertEqual(orders[0], ("SELL", "SPY", {"qty": "100"}))
+        self.assertEqual(orders[1][:2], ("SELL", "BIL"))
+        self.assertEqual(orders[-1], ("BUY", "TQQQ", {"notional": "250000.00"}))
+        self.assertEqual(ct.plan_orders(None, 500000.0, positions, park=True), [])
+        same = [{"symbol": "TQQQ", "qty": "1", "availableQty": "1", "marketValue": "250500"},
+                {"symbol": "BIL", "qty": "1", "availableQty": "1", "marketValue": "245000"}]
+        self.assertEqual(ct.plan_orders({"TQQQ": 0.5}, 500000.0, same, park=True), [])
+
+    def test_month_end_and_due_windows(self):
+        self.assertTrue(ct.month_end({"tradingDate": "2026-11-30", "nextRegularOpen": "2026-12-01T14:30:00Z"}))
+        self.assertFalse(ct.month_end({"tradingDate": "2026-11-20", "nextRegularOpen": "2026-11-23T14:30:00Z"}))
+        crypto = algos.CryptoStack()
+        clock = {"session": "CLOSED", "crypto": {"enabled": True}}
+        sat = datetime(2026, 11, 21, 15, 50, tzinfo=ct.ET)
+        self.assertEqual(ct.algo_due(crypto, clock, sat, ""), "2026-11-21")
+        self.assertIsNone(ct.algo_due(crypto, clock, sat, "2026-11-21"))
+        self.assertIsNone(ct.algo_due(algos.Panic(), clock, sat, ""))  # stocks: regular sessions only
 
 
 class BookingTest(Base):

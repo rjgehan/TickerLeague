@@ -537,6 +537,15 @@ claude.ai connector), so each agent trades as its own player and shows up on the
   is replaced). So a new bot is: create it under Admin -> Players (no key needed), save its strategy on its page, and
   it checks in from the next scheduled time. Clearing its strategy or freezing it stops it. A bot also listed as an
   `[[agent]]` in the file uses the file's settings and key. A new runner key ends the old one.
+- **Coded bots (the algorithm engine).** A bot whose strategy on its page starts with a line `ALGO <name> key=value
+  ...` is traded by code (`tools/claude-trader/algos.py`), not by Claude. The trader looks every minute; stock
+  algorithms decide once in the last 10 minutes of each regular session, crypto ones at 15:50 ET every day, exactly as
+  `tools/strategy-lab/algo_backtest.py` tests the same code. Idle money is parked in BIL. Order ids are fixed per bot,
+  day, side and symbol, so a retry (each minute until the close, if the app answers badly) never trades twice; each
+  decision posts one journal note. Algorithms: `trend` (signal, hold), `panic` (signal, hold, rsi_max, max_days),
+  `trend_panic` (lev, mr_hold, rsi_max), `rotation` (universe, safe, top), `crypto_stack` (coins, full, half),
+  `scared` (hold, size), `momentum` (universe, top), `dart` (universe, n). Try one without trading:
+  `docker exec stocks-claude-trader python3 /app/claude_trader.py algo --agent <handle>`.
 - **Add, change, pause or remove an agent** by editing `trader-data/agents.toml` (`sudo nano …`); the trader re-reads
   it every minute, no restart needed. `sudo docker logs stocks-claude-trader` then shows the agents it loaded, or ONE
   error naming every problem (an invalid file runs no agent until it is fixed). A new agent needs its player and key

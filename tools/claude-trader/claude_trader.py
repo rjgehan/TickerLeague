@@ -59,6 +59,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import algos  # noqa: E402  (next to this file: the coded strategies of the algorithm engine)
+
 ET = ZoneInfo("America/New_York")
 DEFAULT_SCHEDULE_ET = "09:30,12:45,15:50"
 # A check-in not started within this many minutes of its time (the Mac was asleep, the server was busy) is skipped.
@@ -77,6 +80,7 @@ CLAIM_PATH = "/api/v1/agent-runs/requests/claim"
 CLOCK_PATH = "/api/v1/market/clock"  # server mode: before a weekend check-in (is crypto trading on?)
 HEARTBEAT_PATH = "/api/v1/agent-runs/requests/heartbeat"
 PLAN_USAGE_PATH = "/api/v1/agent-runs/plan-usage"  # server mode: the plan's meters around check-ins and rounds
+JOURNAL_PATH = "/api/v1/journal"            # the algorithm engine's one public note per decision
 STRATEGY_PATH = "/api/v1/account/strategy"  # server mode: the strategy the owner saved on the bot's page
 RUNNER_BOTS_PATH = "/api/v1/runner/bots"     # server mode, with a [runner] key: the owner's bots with a strategy
 RUNNER_KEY_PATH = "/api/v1/runner/bots/{}/key"  # ... and a key for each (kept in runner-keys.json, mode 600)
@@ -1709,6 +1713,240 @@ class AgentsWatch:
         return agents
 
 
+# ------------------------------------------------------------------------------------------------ algorithm engine
+# A bot whose strategy (on its page in the app) starts with "ALGO <name> ..." is traded by code (algos.py), not by
+# Claude: the engine looks every minute and decides once a day near the close (stock strategies, on trading days)
+# or at 15:50 ET every day (crypto), exactly as the backtests trade. It retries each minute until the close if the app
+# answers badly, and keeps each bot's small state in agents/<handle>/algo.json.
+
+ALGO_DECIDE_BEFORE_CLOSE_MIN = 10   # stock strategies decide in the last 10 minutes of the regular session
+ALGO_CRYPTO_AT = "15:50"            # crypto strategies decide at this ET time every day
+ALGO_CASH_KEEP = 1000.0             # dollars left as cash after parking the rest in BIL
+ALGO_MIN_TRADE = 1000.0             # smaller differences are not traded
+ALGO_BIL_SLACK = 10000.0            # BIL is topped up or sold only beyond this difference
+ALGO_TEXT_CACHE = {}                # handle -> (monotonic time, strategy text) for agents from the agents file
+
+
+def api_get(cfg: Config, agent: Agent, path: str) -> tuple:
+    """GET with the agent's key: (HTTP status, the JSON answer or None); network trouble raises OSError."""
+    req = urllib.request.Request(api_url(cfg, path), headers={"Authorization": f"Bearer {agent.key}",
+                                                              "Accept": "application/json",
+                                                              "X-Stocks-Client": CLIENT_HEADER})
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+    except http.client.HTTPException as e:
+        raise OSError(f"a broken answer: {type(e).__name__}") from e
+    try:
+        return status, (json.loads(raw.decode("utf-8", "replace")) if raw else None)
+    except ValueError:
+        return status, None
+
+
+def strategy_text(cfg: Config, agent: Agent) -> str:
+    """The text that decides how the agent trades: a runner bot's comes with the runner's list; a file agent's is the
+    one saved on its page (asked at most every RUNNER_REFRESH_S), else the file's."""
+    if agent.auto or not cfg.server:
+        return agent.strategy
+    at, text = ALGO_TEXT_CACHE.get(agent.handle, (None, None))
+    if at is None or time.monotonic() - at >= RUNNER_REFRESH_S:
+        found, _ = app_strategy(cfg, agent)
+        text = found or agent.strategy
+        ALGO_TEXT_CACHE[agent.handle] = (time.monotonic(), text)
+    return text
+
+
+def split_algos(cfg: Config, agents: list) -> tuple:
+    """(the agents Claude runs, [(agent, strategy object, text)] the engine runs). An "ALGO" line naming an unknown
+    algorithm is logged and the agent runs nothing (better than Claude guessing)."""
+    llm, coded = [], []
+    for a in agents:
+        text = strategy_text(cfg, a) if cfg.server else a.strategy
+        try:
+            strat = algos.parse(text)
+        except ValueError as e:
+            log(f"ERROR: {e}; fix the strategy on the bot's page", a.handle)
+            continue
+        if strat is None:
+            llm.append(a)
+        elif a.enabled:
+            coded.append((a, strat, text))
+    return llm, coded
+
+
+def load_algo_state(agent: Agent) -> dict:
+    try:
+        d = json.loads((agent.dir / "algo.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_algo_state(agent: Agent, d: dict) -> None:
+    agent.dir.mkdir(parents=True, exist_ok=True)
+    tmp = agent.dir / "algo.json.tmp"
+    tmp.write_text(json.dumps(d, indent=2, sort_keys=True))
+    os.replace(tmp, agent.dir / "algo.json")
+
+
+def algo_due(strat, clock: dict, now: datetime, decided: str) -> str | None:
+    """The day key to decide for now, or None: stock strategies in the last minutes of a regular session, crypto
+    ones from ALGO_CRYPTO_AT every day while crypto trades; once per day key."""
+    if strat.crypto:
+        crypto = clock.get("crypto") if isinstance(clock.get("crypto"), dict) else {}
+        day = now.strftime("%Y-%m-%d")
+        if crypto.get("enabled") is True and now.strftime("%H:%M") >= ALGO_CRYPTO_AT and decided != day:
+            return day
+        return None
+    if clock.get("session") != "REGULAR":
+        return None
+    day = str(clock.get("tradingDate") or now.strftime("%Y-%m-%d"))
+    ends = clock.get("sessionEndsAt")
+    try:
+        close = datetime.fromisoformat(str(ends).replace("Z", "+00:00")).astimezone(ET)
+    except ValueError:
+        close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+    if (close - now).total_seconds() <= ALGO_DECIDE_BEFORE_CLOSE_MIN * 60 and decided != day:
+        return day
+    return None
+
+
+def month_end(clock: dict) -> bool:
+    """True on the month's last regular session: the next regular open is in another month."""
+    day = str(clock.get("tradingDate") or "")
+    nxt = str(clock.get("nextRegularOpen") or "")
+    try:
+        nxt_day = datetime.fromisoformat(nxt.replace("Z", "+00:00")).astimezone(ET).strftime("%Y-%m-%d")
+    except ValueError:
+        return False
+    return bool(day) and day[:7] != nxt_day[:7]
+
+
+def algo_inputs(cfg: Config, agent: Agent, strat) -> tuple:
+    """(indicators by symbol, account, positions) for one decision; raises OSError/ValueError when the app cannot
+    give them (the decision is then retried next minute)."""
+    ind = {}
+    for sym in strat.needs():
+        status, body = api_get(cfg, agent, f"/api/v1/assets/{urllib.parse.quote(sym, safe='')}/indicators")
+        if status != 200 or not isinstance(body, dict):
+            raise ValueError(f"indicators of {sym}: {http_problem(status, body)}")
+        ind[sym] = {k: algos.num(v) for k, v in body.items() if k not in ("symbol", "asOf", "todayIncluded")}
+    status, account = api_get(cfg, agent, "/api/v1/account")
+    if status != 200 or not isinstance(account, dict):
+        raise ValueError(f"account: {http_problem(status, account)}")
+    status, positions = api_get(cfg, agent, "/api/v1/account/positions")
+    if status != 200 or not isinstance(positions, list):
+        raise ValueError(f"positions: {http_problem(status, positions)}")
+    return ind, account, positions
+
+
+def plan_orders(targets: dict | None, equity: float, positions: list, park: bool) -> list:
+    """The orders that move the account to `targets` (weights of equity; the rest parked in BIL when `park`):
+    sells first (a whole position by quantity, a trim by dollars), then buys by dollars. Small differences are left
+    alone. Returns [(side, symbol, {"qty": ...} or {"notional": ...})]."""
+    if targets is None:
+        return []
+    held = {p["symbol"]: p for p in positions if isinstance(p, dict) and p.get("symbol")}
+    value = {s: algos.num(p.get("marketValue")) or 0.0 for s, p in held.items()}
+    want = {s: w * equity for s, w in targets.items() if w > 0}
+    if park:
+        want[algos.PARK] = max(0.0, equity - sum(want.values()) - ALGO_CASH_KEEP)
+    sells, buys = [], []
+    for sym in sorted(set(held) | set(want)):
+        cur, tgt = value.get(sym, 0.0), want.get(sym, 0.0)
+        slack = ALGO_BIL_SLACK if sym == algos.PARK else ALGO_MIN_TRADE
+        if sym not in want and sym in held:
+            qty = algos.num(held[sym].get("availableQty")) or algos.num(held[sym].get("qty")) or 0.0
+            if qty > 0 and (sym != algos.PARK or park):
+                sells.append(("SELL", sym, {"qty": held[sym].get("availableQty") or held[sym].get("qty")}))
+        elif cur - tgt > slack:
+            sells.append(("SELL", sym, {"notional": f"{cur - tgt:.2f}"}))
+        elif tgt - cur > slack:
+            buys.append(("BUY", sym, {"notional": f"{tgt - cur:.2f}"}))
+    # BIL is sold last and bought last, with whatever cash is left
+    sells.sort(key=lambda o: o[1] == algos.PARK)
+    buys.sort(key=lambda o: o[1] == algos.PARK)
+    return sells + buys
+
+
+def place_algo_order(cfg: Config, agent: Agent, day: str, side: str, sym: str, size: dict, why: str) -> tuple:
+    """One MARKET order; its client order id is fixed per bot, day, side and symbol, so a retry replays it instead of
+    trading twice. Returns (ok, one line for the log)."""
+    cid = re.sub(r"[^A-Za-z0-9_-]", "-", f"algo-{day}-{side.lower()}-{sym}")[:64]
+    body = {"symbol": sym, "side": side, "type": "MARKET", "timeInForce": "DAY", "clientOrderId": cid,
+            "rationale": why[:500], **size}
+    try:
+        status, answer = api_post(cfg, agent, "/api/v1/orders", body)
+    except OSError as e:
+        return False, f"{side} {sym}: the app could not be reached ({e})"
+    if status in (200, 201):
+        what = f"{size.get('qty')} sh" if "qty" in size else f"${size['notional']}"
+        return True, f"{side} {sym} {what}" + (" (replayed)" if isinstance(answer, dict) and answer.get("replayed") else "")
+    return False, f"{side} {sym}: {http_problem(status, answer)}"
+
+
+def tick_algos(cfg: Config, coded: list, now: datetime, dry_run: bool = False, force: bool = False) -> None:
+    """Every minute: for each engine bot whose decision is due, read the market, decide and trade."""
+    if not coded:
+        return
+    try:
+        status, clock = api_get(cfg, coded[0][0], CLOCK_PATH)
+    except OSError as e:
+        log(f"algorithm engine: the app does not answer ({e})")
+        return
+    if status != 200 or not isinstance(clock, dict):
+        log(f"algorithm engine: the market clock answers {http_problem(status, clock)}")
+        return
+    for agent, strat, text in coded:
+        h = agent.handle
+        saved = load_algo_state(agent)
+        if saved.get("text") != text:        # a new or changed strategy starts from a clean state
+            saved = {"text": text, "state": {}, "decided": ""}
+        day = algo_due(strat, clock, now, saved.get("decided", ""))
+        if force and day is None:
+            day = str(clock.get("tradingDate") or now.strftime("%Y-%m-%d"))
+        if day is None:
+            continue
+        try:
+            ind, account, positions = algo_inputs(cfg, agent, strat)
+        except (OSError, ValueError) as e:
+            log(f"algorithm {strat.name}: no decision yet, retrying next minute: {e}", h)
+            continue
+        equity = algos.num(account.get("equity")) or 0.0
+        held = {p["symbol"]: (algos.num(p.get("marketValue")) or 0.0) / equity
+                for p in positions if isinstance(p, dict) and p.get("symbol") not in (None, algos.PARK) and equity}
+        state = json.loads(json.dumps(saved.get("state", {})))   # a copy: kept only when every order went through
+        try:
+            dec = strat.decide(algos.Ctx(ind, held, month_end(clock), state, day, h))
+        except (KeyError, TypeError, ZeroDivisionError) as e:
+            log(f"algorithm {strat.name}: cannot decide ({type(e).__name__}: {e}); retrying next minute", h)
+            continue
+        orders = plan_orders(dec.targets, equity, positions, park=not strat.crypto)
+        log(f"algorithm {strat.name} decides: {dec.why}; {len(orders)} order(s)", h)
+        if dry_run:
+            for side, sym, size in orders:
+                log(f"  dry run: {side} {sym} {size}", h)
+            continue
+        done, failed = [], []
+        for side, sym, size in orders:
+            ok, line = place_algo_order(cfg, agent, day, side, sym, size, f"ALGO {strat.name}: {dec.why}")
+            (done if ok else failed).append(line)
+            log(("  " if ok else "  FAILED ") + line, h)
+        if failed:
+            continue                          # the whole decision runs again next minute (orders replay)
+        saved.update(state=state, decided=day)
+        save_algo_state(agent, saved)
+        note = f"[ALGO {strat.name}] {dec.why}." + (f" Orders: {'; '.join(done)}." if done else " No trades.")
+        syms = [s.replace("/", "") for s in list((dec.targets or {}).keys())[:5]]
+        try:
+            api_post(cfg, agent, JOURNAL_PATH, {"text": note[:500], "symbols": syms})
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------------------------------------------ commands
 
 def install_signal_handlers() -> None:
@@ -1734,8 +1972,10 @@ def tick(cfg: Config) -> int:
         log(f"WARNING: {w}")
     install_signal_handlers()
     sessions = Sessions(cfg.max_parallel)
-    tick_agents(cfg, agents.agents, sessions, now_et())
-    tick_requests(cfg, agents.agents, sessions)
+    llm, coded = split_algos(cfg, agents.agents) if cfg.server else (agents.agents, [])
+    tick_algos(cfg, coded, now_et())
+    tick_agents(cfg, llm, sessions, now_et())
+    tick_requests(cfg, llm, sessions)
     sessions.wait()
     if cfg.server:
         flush_reports(cfg, sessions)
@@ -1802,8 +2042,10 @@ def serve(cfg: Config) -> int:
     while not STOP.is_set():
         try:
             agents = watch.agents(cfg)
-            tick_agents(cfg, agents, sessions, now_et())
-            tick_requests(cfg, agents, sessions)
+            llm, coded = split_algos(cfg, agents) if cfg.server else (agents, [])
+            tick_algos(cfg, coded, now_et())
+            tick_agents(cfg, llm, sessions, now_et())
+            tick_requests(cfg, llm, sessions)
         except Exception as e:  # keep serving; the next minute may work
             log(f"ERROR: tick failed: {type(e).__name__}: {e}")
         STOP.wait(60.5 - time.time() % 60)  # just after the next minute starts
@@ -2009,6 +2251,21 @@ def status(cfg: Config, handle: str | None) -> int:
     return 0
 
 
+def algo_once(cfg: Config, handle: str, trade: bool) -> int:
+    """`algo --agent X`: decide now for one coded bot, whatever the time (a dry run unless --trade)."""
+    try:
+        agent = pick_agent(load_agents(cfg).agents, handle)
+    except ConfigError as e:
+        say(f"error: {e}")
+        return 2
+    _, coded = split_algos(cfg, [agent])
+    if not coded:
+        say(f"@{agent.handle} is not a coded bot: its strategy does not start with ALGO <name>")
+        return 1
+    tick_algos(cfg, coded, now_et(), dry_run=not trade, force=True)
+    return 0
+
+
 def main(argv: list) -> int:
     ap = argparse.ArgumentParser(description="Prompt Claude Code to trade in the league on a schedule.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2022,6 +2279,9 @@ def main(argv: list) -> int:
     sub.add_parser("check", help="configuration and agents, without keys")
     t = sub.add_parser("selftest", help="each enabled agent calls whoami; is its key the right player's?")
     t.add_argument("--agent", help="only this agent")
+    al = sub.add_parser("algo", help="the algorithm engine's decision now for one coded bot (default: a dry run)")
+    al.add_argument("--agent", required=True, help="the bot's handle")
+    al.add_argument("--trade", action="store_true", help="place the orders (otherwise only print them)")
     sub.add_parser("install", help="macOS: start the launch agent")
     sub.add_parser("uninstall", help="macOS: stop the launch agent")
     a = ap.parse_args(argv)
@@ -2045,6 +2305,8 @@ def main(argv: list) -> int:
         return check(cfg)
     if a.cmd == "selftest":
         return selftest(cfg, a.agent)
+    if a.cmd == "algo":
+        return algo_once(cfg, a.agent, a.trade)
     if a.cmd == "install":
         return install(cfg)
     if a.cmd == "uninstall":

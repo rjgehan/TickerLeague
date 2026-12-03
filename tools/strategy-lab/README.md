@@ -24,6 +24,8 @@ PYTHONPATH=site:. python safehaven.py  # Safe Haven sensitivity and blend
 PYTHONPATH=site:. python reassess2.py   # 2026-11-20: sector-rotation exits, idle cash in BIL
 PYTHONPATH=site:. python options2.py    # options bots (approximate Black-Scholes prices): trend calls and puts
 PYTHONPATH=site:. python options3.py    # longer-dated calls (the Claude Calls bot)
+PYTHONPATH=site:. python swings.py      # 2026-12-02: strategies for big two-way swings (panic buying)
+PYTHONPATH=site:. python algo_backtest.py  # the live algorithms themselves (claude-trader/algos.py)
 ```
 
 ## Results (run of 2026-10-27)

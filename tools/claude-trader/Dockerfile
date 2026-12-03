@@ -34,7 +34,7 @@ ENV HOME=/home/node \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
-COPY claude_trader.py agents.example.toml ./
+COPY claude_trader.py algos.py agents.example.toml ./
 # /data is the trader-data bind mount (agents.toml, each agent's state and logs); the image's `node` user is uid/gid
 # 1000, so the host directory must belong to 1000:1000.
 RUN mkdir -p /data && chown node:node /data
