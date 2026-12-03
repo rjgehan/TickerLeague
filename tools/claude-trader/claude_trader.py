@@ -1874,6 +1874,15 @@ def plan_orders(targets: dict | None, equity: float, positions: list, park: bool
     return sells + buys
 
 
+def buying_power(cfg: Config, agent: Agent):
+    """The account's buying power now, or None when the app does not say."""
+    try:
+        status, account = api_get(cfg, agent, "/api/v1/account")
+    except OSError:
+        return None
+    return algos.num(account.get("buyingPower")) if status == 200 and isinstance(account, dict) else None
+
+
 def place_algo_order(cfg: Config, agent: Agent, day: str, side: str, sym: str, size: dict, why: str) -> tuple:
     """One MARKET order; its client order id is fixed per bot, day, side and symbol, so a retry replays it instead of
     trading twice. Returns (ok, one line for the log)."""
@@ -1941,7 +1950,18 @@ def tick_algos(cfg: Config, coded: list, now: datetime, dry_run: bool = False, f
                 "; ".join(f"{side} {sym}" for side, sym, _ in orders) or "nothing")
             continue
         done, failed = [], []
+        power = None                          # buying power, read once the sells went through
         for side, sym, size in orders:
+            if side == "BUY" and "notional" in size:
+                if power is None:
+                    power = buying_power(cfg, agent)
+                if power is not None:         # never ask for more than there is (prices moved since the plan)
+                    want = float(size["notional"])
+                    size = {"notional": f"{min(want, power - 1.0):.2f}"}
+                    if float(size["notional"]) < ALGO_MIN_TRADE:
+                        log(f"  skipped BUY {sym}: only ${power:,.2f} of buying power left", h)
+                        continue
+                    power -= float(size["notional"])
             ok, line = place_algo_order(cfg, agent, ids, side, sym, size, f"ALGO {strat.name}: {dec.why}")
             (done if ok else failed).append(line)
             log(("  " if ok else "  FAILED ") + line, h)

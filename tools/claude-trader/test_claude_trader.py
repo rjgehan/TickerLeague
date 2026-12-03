@@ -680,6 +680,15 @@ class AlgoEngineTest(Base):
                 {"symbol": "BIL", "qty": "1", "availableQty": "1", "marketValue": "245000"}]
         self.assertEqual(ct.plan_orders({"TQQQ": 0.5}, 500000.0, same, park=True), [])
 
+    def test_buys_never_ask_for_more_than_the_buying_power(self):
+        self.app.indicators = {"QQQ": ind(608, sma5=640, rsi2=2.1)}
+        self.app.account = {"equity": "500000.00", "cash": "200000.00", "buyingPower": "200000.00"}
+        self.app.positions = [{"symbol": "SPY", "qty": "10", "availableQty": "10", "marketValue": "300000"}]
+        cfg = self.cfg()
+        self.run_tick(cfg, datetime(2026, 11, 20, 15, 51, tzinfo=ct.ET))
+        buys = [b for _, b in self.app.orders if b["side"] == "BUY"]
+        self.assertEqual([(b["symbol"], b["notional"]) for b in buys], [("TQQQ", "199999.00")])
+
     def test_a_full_allocation_leaves_cash_and_crypto_paths_use_a_dash(self):
         orders = ct.plan_orders({"AAPL": 1 / 3, "AMD": 1 / 3, "TSLA": 1 / 3}, 500000.0, [], park=False)
         self.assertEqual([o[2]["notional"] for o in orders], ["166333.33"] * 3)
