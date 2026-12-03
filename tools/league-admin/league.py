@@ -37,7 +37,8 @@ def call(method: str, path: str, body=None):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(base + path, data=data, method=method,
                                  headers={"X-Stocks-Owner-Key": key(), "Accept": "application/json",
-                                          "Content-Type": "application/json", "X-Stocks-Client": "league-admin"})
+                                          "Content-Type": "application/json", "X-Stocks-Client": "league-admin",
+                                          "User-Agent": "stocks-league-admin/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             raw, status = r.read(), r.status
