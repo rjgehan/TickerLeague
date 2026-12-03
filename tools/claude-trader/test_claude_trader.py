@@ -651,6 +651,23 @@ class AlgoEngineTest(Base):
         agent = ct.pick_agent(ct.load_agents(cfg).agents, "claude")
         self.assertTrue(ct.load_algo_state(agent)["state"]["in"])
 
+    def test_run_now_decides_at_once_and_the_close_still_decides(self):
+        cfg = self.cfg()
+        self.app.claims[KEY_A] = [{"id": "arq_9", "handle": "claude", "requestedBy": "rjgehan", "dryRun": False}]
+        _, coded = ct.split_algos(cfg, ct.load_agents(cfg).agents)
+        with capture() as out, fixed(datetime(2026, 11, 20, 10, 0, tzinfo=ct.ET)):
+            ct.tick_algo_requests(cfg, coded)
+        self.assertIn("claimed run request arq_9", out.getvalue())
+        self.assertEqual([b["clientOrderId"] for _, b in self.app.orders], ["algo-2026-11-20-r1000-buy-TQQQ"])
+        rid, body, _ = self.app.finished[-1]
+        self.assertEqual((rid, body["status"]), ("arq_9", "DONE"))
+        self.assertIn("ALGO panic: QQQ rsi2 2.1 < 5", body["message"])
+        agent = ct.pick_agent(ct.load_agents(cfg).agents, "claude")
+        self.assertEqual(ct.load_algo_state(agent)["decided"], "")    # the close is still to decide
+        self.run_tick(cfg, datetime(2026, 11, 20, 15, 51, tzinfo=ct.ET))
+        self.assertEqual(self.app.orders[-1][1]["clientOrderId"], "algo-2026-11-20-buy-TQQQ")
+        self.assertEqual(ct.load_algo_state(agent)["decided"], "2026-11-20")
+
     def test_plan_orders_sells_first_parks_in_bil_and_skips_small_changes(self):
         positions = [{"symbol": "SPY", "qty": "100", "availableQty": "100", "marketValue": "70000"},
                      {"symbol": "BIL", "qty": "4000", "availableQty": "4000", "marketValue": "400000"}]

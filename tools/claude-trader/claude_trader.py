@@ -1888,32 +1888,37 @@ def place_algo_order(cfg: Config, agent: Agent, day: str, side: str, sym: str, s
     return False, f"{side} {sym}: {http_problem(status, answer)}"
 
 
-def tick_algos(cfg: Config, coded: list, now: datetime, dry_run: bool = False, force: bool = False) -> None:
-    """Every minute: for each engine bot whose decision is due, read the market, decide and trade."""
+def tick_algos(cfg: Config, coded: list, now: datetime, dry_run: bool = False, force: bool = False) -> dict:
+    """Every minute: for each engine bot whose decision is due, read the market, decide and trade. force (Run now, or
+    the algo command): decide now whatever the time; such a run keeps the strategy's state but does not count as the
+    day's decision (the close still decides) and its orders get ids of their own. Returns {handle: one-line result}."""
+    results = {}
     if not coded:
-        return
+        return results
     try:
         status, clock = api_get(cfg, coded[0][0], CLOCK_PATH)
     except OSError as e:
         log(f"algorithm engine: the app does not answer ({e})")
-        return
+        return {a.handle: f"the app does not answer ({e})" for a, _, _ in coded}
     if status != 200 or not isinstance(clock, dict):
         log(f"algorithm engine: the market clock answers {http_problem(status, clock)}")
-        return
+        return {a.handle: f"the market clock answers {http_problem(status, clock)}" for a, _, _ in coded}
     for agent, strat, text in coded:
         h = agent.handle
         saved = load_algo_state(agent)
         if saved.get("text") != text:        # a new or changed strategy starts from a clean state
             saved = {"text": text, "state": {}, "decided": ""}
-        day = algo_due(strat, clock, now, saved.get("decided", ""))
-        if force and day is None:
+        day = None if force else algo_due(strat, clock, now, saved.get("decided", ""))
+        if force:
             day = str(clock.get("tradingDate") or now.strftime("%Y-%m-%d"))
         if day is None:
             continue
+        ids = f"{day}-r{now:%H%M}" if force else day        # a forced run's orders never replay the close's
         try:
             ind, account, positions = algo_inputs(cfg, agent, strat)
         except (OSError, ValueError) as e:
             log(f"algorithm {strat.name}: no decision yet, retrying next minute: {e}", h)
+            results[h] = f"no decision: {e}"
             continue
         equity = algos.num(account.get("equity")) or 0.0
         held = {p["symbol"]: (algos.num(p.get("marketValue")) or 0.0) / equity
@@ -1923,28 +1928,59 @@ def tick_algos(cfg: Config, coded: list, now: datetime, dry_run: bool = False, f
             dec = strat.decide(algos.Ctx(ind, held, month_end(clock), state, day, h))
         except (KeyError, TypeError, ZeroDivisionError) as e:
             log(f"algorithm {strat.name}: cannot decide ({type(e).__name__}: {e}); retrying next minute", h)
+            results[h] = f"cannot decide ({type(e).__name__}: {e})"
             continue
         orders = plan_orders(dec.targets, equity, positions, park=not strat.crypto)
         log(f"algorithm {strat.name} decides: {dec.why}; {len(orders)} order(s)", h)
         if dry_run:
             for side, sym, size in orders:
                 log(f"  dry run: {side} {sym} {size}", h)
+            results[h] = f"dry run: {dec.why}; would place " + (
+                "; ".join(f"{side} {sym}" for side, sym, _ in orders) or "nothing")
             continue
         done, failed = [], []
         for side, sym, size in orders:
-            ok, line = place_algo_order(cfg, agent, day, side, sym, size, f"ALGO {strat.name}: {dec.why}")
+            ok, line = place_algo_order(cfg, agent, ids, side, sym, size, f"ALGO {strat.name}: {dec.why}")
             (done if ok else failed).append(line)
             log(("  " if ok else "  FAILED ") + line, h)
         if failed:
+            results[h] = f"{dec.why}; FAILED: {'; '.join(failed)}"
             continue                          # the whole decision runs again next minute (orders replay)
-        saved.update(state=state, decided=day)
+        saved["state"] = state
+        if not force:
+            saved["decided"] = day
         save_algo_state(agent, saved)
+        results[h] = f"{dec.why}; " + ("; ".join(done) if done else "no trades")
         note = f"[ALGO {strat.name}] {dec.why}." + (f" Orders: {'; '.join(done)}." if done else " No trades.")
         syms = [s.replace("/", "") for s in list((dec.targets or {}).keys())[:5]]
         try:
             api_post(cfg, agent, JOURNAL_PATH, {"text": note[:500], "symbols": syms})
         except OSError:
             pass
+    return results
+
+
+def tick_algo_requests(cfg: Config, coded: list) -> None:
+    """Run now for coded bots: claim the bot's oldest request and decide at once (dryRun: decide, place nothing)."""
+    if not cfg.server or STOP.is_set():
+        return
+    for agent, strat, text in coded:
+        try:
+            verdict, got = claim_request(cfg, agent)
+        except Exception as e:  # keep serving the other bots
+            log(f"ERROR: run requests: {type(e).__name__}: {e}", agent.handle)
+            continue
+        if verdict != "claimed":
+            continue
+        rid, by, dry = str(got["id"]), str(got.get("requestedBy") or "?"), bool(got.get("dryRun"))
+        log(f"claimed run request {rid} from @{by}{' (dry run)' if dry else ''}: the algorithm decides now", agent.handle)
+        result = tick_algos(cfg, [(agent, strat, text)], now_et(), dry_run=dry, force=True).get(agent.handle, "")
+        ok = not result.startswith(("no decision", "cannot decide", "the app", "the market clock")) \
+            and "FAILED" not in result
+        try:
+            finish_request(cfg, agent, rid, "DONE" if ok else "FAILED", f"ALGO {strat.name}: {result}"[:REPORT_MAX_CHARS])
+        except OSError as e:
+            log(f"could not report run request {rid}: {e}", agent.handle)
 
 
 # ------------------------------------------------------------------------------------------------ commands
@@ -1974,6 +2010,7 @@ def tick(cfg: Config) -> int:
     sessions = Sessions(cfg.max_parallel)
     llm, coded = split_algos(cfg, agents.agents) if cfg.server else (agents.agents, [])
     tick_algos(cfg, coded, now_et())
+    tick_algo_requests(cfg, coded)
     tick_agents(cfg, llm, sessions, now_et())
     tick_requests(cfg, llm, sessions)
     sessions.wait()
@@ -2044,6 +2081,7 @@ def serve(cfg: Config) -> int:
             agents = watch.agents(cfg)
             llm, coded = split_algos(cfg, agents) if cfg.server else (agents, [])
             tick_algos(cfg, coded, now_et())
+            tick_algo_requests(cfg, coded)
             tick_agents(cfg, llm, sessions, now_et())
             tick_requests(cfg, llm, sessions)
         except Exception as e:  # keep serving; the next minute may work
